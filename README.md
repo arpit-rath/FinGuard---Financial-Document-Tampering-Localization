@@ -2,6 +2,13 @@
 
 FinGuard finds **where** a salary slip or GST invoice was edited (amounts, dates, names, account numbers, GSTINs), even after JPEG compression, WhatsApp forwarding or scanning, and explains **why** each region is suspicious. Instead of only classifying a document as fake, it outputs a pixel mask of the edited regions, a risk level, and a plain-language reason for each flag.
 
+Two models are included:
+
+| Model | Trained on | Location |
+| --- | --- | --- |
+| **v2 (default)** | FinGuard-IN + DocTwin receipts (CORD, WildReceipt) | `checkpoints/best.pt` (threshold 0.96) |
+| v1 | FinGuard-IN only | `checkpoints/v1_finguard_only/best.pt` (threshold 0.95) |
+
 ## 1. Problem
 
 Loan, insurance, audit and tax teams receive salary slips, invoices and bank documents as photos, scans and WhatsApp forwards. Fraudsters change a figure (net pay, invoice total), a date or an identifier, and the edit is invisible to the eye and to plain OCR. Two things make this hard:
@@ -67,7 +74,9 @@ Tolerance is ₹0.50. Each violation records the fields involved.
 - Risk: **HIGH** if any tampered region, **MEDIUM** if only inconsistencies or weak pixel evidence, **LOW** otherwise.
 - The decision threshold is chosen on the validation split with `calibrate.py` (0.95 for the released model; 0.5 if no `checkpoints/threshold.json` exists).
 
-## 3. Dataset: FinGuard-IN (synthetic)
+## 3. Datasets
+
+### 3.1 FinGuard-IN (synthetic, built for this project)
 
 No public dataset covers Indian salary slips and GST invoices with pixel masks, so `generate_data.py` builds one. All names, companies, PANs, GSTINs (with valid check digits), IFSCs and account numbers are synthetic.
 
@@ -105,7 +114,22 @@ No public dataset covers Indian salary slips and GST invoices with pixel masks, 
 - **Test pages:** each saved in all five conditions.
 - **The simulated scan** applies rotation up to ±1.2°, Gaussian blur, sensor noise, brightness and contrast shift, then JPEG q75 to 90. Masks are rotated identically.
 
+### 3.2 DocTwin (public benchmark of AI-generated document forgeries)
+
+[DocTwin](https://github.com/UCSB-AI/DocTwin) (UCSB and Amazon, 2026; data on [Hugging Face](https://huggingface.co/datasets/rippleripple/DocTwin)) pairs every forged page with its genuine "twin" that differs only by the edit. Forgeries are made with two image-editing models (FLUX.2 klein and Qwen-Image-Edit) on receipts (CORD, SROIE, WildReceipt), business documents (DocILE, Ghega) and multilingual forms (XFUND).
+
+| How FinGuard uses it | Detail |
+| --- | --- |
+| Training | DocTwin's train split for **CORD and WildReceipt** only (receipts; 5.7 GB). XFUND forms (7.8 GB) and DocILE were not used |
+| Forgery scopes | **F2** (one field spliced) and **F3** (2 to 4 consistent fields spliced) plus their genuine twins. **F1** (whole page regenerated) is excluded from training, because its mask is the entire page |
+| Masks | Edited-line **rectangles** from `tampered_bboxes`, not pixel-tight outlines, so DocTwin pixel scores are not directly comparable with FinGuard-IN's |
+| Validation | Pages from DocTwin's own val split |
+| Test | **400 random rows of DocTwin-Bench** (its official test split, all five corpora): each row is a forgery and its genuine twin. Ghega, SROIE and XFUND were never seen in training |
+| Licence | DocTwin code is Apache 2.0; its pages remain under each source corpus's terms |
+
 ## 4. Training
+
+### 4.1 Shared settings (v1 run shown)
 
 | Setting | Value |
 | --- | --- |
@@ -133,11 +157,71 @@ No public dataset covers Indian salary slips and GST invoices with pixel masks, 
 | 7,200 | 65.7 | 0.217 | **0.469** | 0.721 |
 | 8,215 | 75.0 | 0.202 | 0.443 | 0.741 |
 
+### 4.2 v2: FinGuard-IN + DocTwin
+
+Same architecture, loss, optimiser and augmentation as v1, trained from ImageNet weights again with these differences:
+
+| Setting | v2 |
+| --- | --- |
+| Data | FinGuard-IN train (598 pages) repeated to make about half the samples, plus DocTwin CORD + WildReceipt train (F2, F3 and genuine twins) |
+| Budget | 90 minutes: 9,698 iterations on one Tesla T4 |
+| Validation | Every 400 iterations on 60 FinGuard-IN and 40 DocTwin validation pages; best checkpoint by the **mean** of the two F1 scores |
+| Best checkpoint | Iteration 9,600 (88.6 min): validation F1 0.455 (FinGuard-IN) and 0.899 (DocTwin) at threshold 0.5 |
+| Calibrated threshold | **0.96**, maximising the mean validation F1: 0.723 (FinGuard-IN, 95 pages) and 0.912 (DocTwin, 120 pages) |
+
+**v2 validation curve (threshold 0.5, from `checkpoints/log.csv`):**
+
+| Iteration | Minutes | Loss | FinGuard-IN F1 | DocTwin F1 | DocTwin AUC |
+| --- | --- | --- | --- | --- | --- |
+| 400 | 3.1 | 0.693 | 0.275 | 0.477 | 0.935 |
+| 2,400 | 21.9 | 0.389 | 0.285 | 0.745 | 0.982 |
+| 4,400 | 40.5 | 0.294 | 0.386 | 0.866 | 0.994 |
+| 6,400 | 59.0 | 0.268 | 0.410 | 0.913 | 0.997 |
+| 9,600 | 88.6 | 0.213 | **0.455** | **0.899** | 0.997 |
+
 ## 5. Results
 
-**Test set:** 107 documents in a template style never seen in training (84 tampered, 23 genuine), each in 5 conditions. Pixel threshold **0.95**, chosen on the validation split with `calibrate.py` (validation F1 0.692 at 0.95 vs 0.452 at 0.5). "Pixel + rules" uses the rule engine with ground-truth field boxes (oracle OCR); `--ocr easyocr` runs the full OCR pipeline.
+### 5.1 v1 vs v2 on the FinGuard-IN test set
 
-### 5.1 Pixel model (calibrated threshold 0.95)
+107 documents in a template style never seen in training (84 tampered, 23 genuine), each in 5 conditions; pixel-only scores, each model at its own calibrated threshold.
+
+| Test condition | v1 pixel F1 | v2 pixel F1 | v1 image AUC | v2 image AUC |
+| --- | --- | --- | --- | --- |
+| Light JPEG (q88 to 96) | **0.734** | 0.670 | 0.873 | **0.894** |
+| JPEG q75 | **0.742** | 0.666 | 0.856 | **0.898** |
+| Double JPEG q60 | **0.645** | 0.561 | 0.816 | 0.818 |
+| WhatsApp resize + JPEG | **0.678** | 0.631 | **0.867** | 0.843 |
+| Simulated scan | **0.644** | 0.635 | 0.851 | **0.876** |
+
+- **v1 localizes better on FinGuard-IN** (F1 higher by 0.01 to 0.08): it specialised on these templates and tamper methods.
+- **v2 separates tampered from genuine pages better** in 3 conditions (AUC +0.02 to +0.04), about the same after double JPEG, and worse after WhatsApp (−0.02).
+- **v2 misses more edited pixels:** its recall is lower in every condition (0.50 to 0.59 vs 0.60 to 0.71 for v1).
+- **v2 also works on documents and forgery methods it never saw** (5.2), which v1 was never tested on. That is why v2 is the default.
+
+### 5.2 v2 on DocTwin-Bench (independent public test set)
+
+400 random rows of DocTwin's official test split, threshold 0.96. Pixel scores on F2/F3 forgeries (edited-line rectangles); AUC compares each forgery with its genuine twin.
+
+| Group | Pixel F1 | Precision | Recall | IoU | Image AUC | Images |
+| --- | --- | --- | --- | --- | --- | --- |
+| **All (F2 + F3)** | **0.733** | 0.810 | 0.669 | 0.578 | **0.951** | 640 |
+| CORD (seen corpus) | 0.722 | 0.999 | 0.566 | 0.565 | 0.989 | 62 |
+| WildReceipt (seen corpus) | 0.732 | 0.985 | 0.583 | 0.578 | 0.992 | 146 |
+| SROIE (unseen corpus) | 0.778 | 0.817 | 0.742 | 0.637 | 0.983 | 150 |
+| Ghega (unseen corpus) | 0.776 | 0.849 | 0.714 | 0.633 | 0.866 | 150 |
+| XFUND forms (unseen corpus) | 0.635 | 0.646 | 0.625 | 0.465 | 0.899 | 132 |
+| FLUX.2 klein forgeries | 0.710 | 0.753 | 0.672 | 0.551 | 0.939 | 346 |
+| Qwen-Image-Edit forgeries | 0.758 | 0.879 | 0.666 | 0.610 | 0.965 | 294 |
+| F2: one field | 0.765 | 0.795 | 0.736 | 0.619 | 0.931 | 408 |
+| F3: 2 to 4 fields | 0.710 | 0.822 | 0.625 | 0.551 | 0.984 | 232 |
+| F1: whole page regenerated (not trained on) | - | - | - | - | 0.638 | 160 |
+
+- **Generalises across corpora:** SROIE and Ghega, never seen in training, score F1 0.78, higher than the two training corpora (0.72 to 0.73, where precision is near 0.99 but recall is lower). XFUND forms are the hardest (0.64).
+- **Whole-page regeneration is the gap:** with no single edited region, F1 forgeries are barely separated from their twins (AUC 0.64).
+
+### 5.3 v1 details
+
+#### v1 pixel model (calibrated threshold 0.95)
 
 | Test condition | Pixel F1 | Precision | Recall | IoU | Image AUC |
 | --- | --- | --- | --- | --- | --- |
@@ -147,7 +231,7 @@ No public dataset covers Indian salary slips and GST invoices with pixel masks, 
 | WhatsApp resize + JPEG | **0.678** | 0.772 | 0.604 | 0.512 | 0.867 |
 | Simulated scan | **0.644** | 0.688 | 0.605 | 0.475 | 0.851 |
 
-### 5.2 Effect of threshold calibration
+#### Effect of threshold calibration (v1)
 
 | Test condition | F1 at 0.5 | F1 at 0.95 (calibrated) |
 | --- | --- | --- |
@@ -159,7 +243,7 @@ No public dataset covers Indian salary slips and GST invoices with pixel masks, 
 
 At 0.5 the model found 83 to 87% of edited pixels, but only 34 to 41% of what it marked was edited. Calibrating on validation traded some recall for much higher precision and raised F1 by 0.12 to 0.19 in every condition. The best value sat at the top of the searched range (0.95), so a finer search above 0.95 may help a little more.
 
-### 5.3 By edit type (pixel F1, calibrated)
+#### By edit type (v1, pixel F1, calibrated)
 
 | Test condition | Inconsistent (single field) | Consistent (several fields) | Identity (digit, name, date) |
 | --- | --- | --- | --- |
@@ -171,13 +255,13 @@ At 0.5 the model found 83 to 87% of edited pixels, but only 34 to 41% of what it
 
 Multi-field edits are localised with 95 to 98% precision. Single-digit and identity edits (one copied digit, a changed name or date) are the hardest.
 
-### 5.4 Financial rules
+### 5.4 Financial rules (both models)
 
 - **Document level:** the rules flag **48 of 84 tampered** test documents and **0 of 23 genuine** ones, in every condition (no false alarms).
 - **What they catch:** every edit that breaks arithmetic, a date or the GSTIN check digit.
 - **What they can't catch:** consistent edits and most name or account changes pass the rules by design, so those depend on the pixel model.
 
-**Pixel + rules fusion:** the rule boost does **not** improve pixel F1. It changes F1 by −0.006 to −0.015, because a broken rule implicates several fields (e.g. gross *and* net pay) and boosting the innocent one adds false pixels. In FinGuard, the rules' value is:
+**Pixel + rules fusion:** the rule boost does **not** improve pixel F1. With v1 it changes F1 by −0.006 to −0.015; with v2 by −0.006 to +0.001, because a broken rule implicates several fields (e.g. gross *and* net pay) and boosting the innocent one adds false pixels. In FinGuard, the rules' value is:
 - a separate, verifiable signal that catches 48 of 84 tampered documents with zero false alarms
 - the **reason** shown for each flag
 - "inconsistent" warnings when pixels show nothing
@@ -201,6 +285,14 @@ python evaluate.py --ckpt checkpoints/best.pt --ocr gt                          
 python app.py                                                                     # demo at http://127.0.0.1:7860
 ```
 
+**v2 with DocTwin (Kaggle):** upload `finguard_in` and the code as two Kaggle datasets, import `kaggle_doctwin.ipynb`, enable GPU and Internet, and run it. It downloads the DocTwin train split for CORD and WildReceipt, trains for 90 minutes, calibrates on both validation sets and evaluates on FinGuard-IN and DocTwin-Bench:
+
+```bash
+python train.py --data data/finguard_in --doctwin_repo /tmp/DocTwin --minutes 90 --out checkpoints
+python calibrate.py --data data/finguard_in --ckpt checkpoints/best.pt --doctwin_repo /tmp/DocTwin
+python evaluate_doctwin.py --ckpt checkpoints/best.pt --max 400                   # DocTwin-Bench from Hugging Face
+```
+
 `demo_docs/` holds 15 test documents named by what was edited (e.g. `01_salary_net_pay_inflated.jpg`, `09_invoice_buyer_gstin_digit_changed.jpg`, `15_genuine_salary_slip.jpg`), including WhatsApp and scan versions.
 
 ## 7. Project structure
@@ -210,11 +302,16 @@ generate_data.py      synthetic dataset with tampering masks and metadata
 train.py              SegFormer + SRM training with a wall-clock budget
 calibrate.py          pick the pixel threshold on the validation split
 evaluate.py           pixel-only vs pixel + rules, per test condition and edit type
+evaluate_doctwin.py   pixel and image-level scores on DocTwin-Bench
 app.py                Gradio demo
-kaggle_train.ipynb    train + evaluate on Kaggle
+kaggle_train.ipynb    v1: train + evaluate on Kaggle (FinGuard-IN)
+kaggle_doctwin.ipynb  v2: download DocTwin, train, calibrate, evaluate on Kaggle
+checkpoints/          v2 model (best.pt, git-ignored), threshold, training log; v1_finguard_only/
+results/              v1_finguard_only/ and v2_finguard_doctwin/ result tables
 finguard/
   model.py            FinGuardNet (SegFormer + SRM), sliding-window inference
   data.py             datasets (FinGuard-IN, optional DocTamper LMDB), tamper-aware crops, augmentation
+  doctwin.py          DocTwin manifests, line-rectangle masks, training and validation pages
   rules.py            OCR with deskew, field extraction, financial rules
   fusion.py           pixel-gated late fusion, regions and explanations
   pipeline.py         end-to-end analysis and drawing for the demo
@@ -224,9 +321,11 @@ finguard/
 
 ## 8. Limitations and future work
 
-- **Synthetic data only:** 2 document types and 8 template styles. Real documents need fine-tuning.
+- **FinGuard-IN is synthetic:** 2 document types and 8 template styles. DocTwin adds real receipt pages with AI-generated edits, but there are still no real Indian salary slips or invoices.
+- **DocTwin masks are line rectangles,** so its pixel scores measure line-level localization; only 400 of its test rows were scored, and whole-page regeneration (F1) is not handled (AUC 0.64).
+- **v2 trades some FinGuard-IN localization for generality** (F1 0.56 to 0.67 vs 0.65 to 0.74 for v1).
 - **Layout-specific extraction:** the OCR field extraction is tuned to these layouts; a layout model (LayoutLMv3 or Donut) would generalise better.
 - **Simulated scans:** print-scan is simulated, not physically printed and scanned.
 - **Single-digit and identity edits** remain hard for the pixel model (F1 0.13 to 0.26).
 - **The rule-boost fusion** lowers pixel F1 slightly; the rules are best used as a separate signal and for explanations.
-- **Future work:** pretraining on DocTamper, learned (cross-attention) fusion, bank statements and receipts, a real print-scan test set, and comparison with DTD and TruFor.
+- **Future work:** add DocTwin's XFUND and DocILE splits, pretraining on DocTamper, learned (cross-attention) fusion, bank statements, a real print-scan test set, and comparison with DTD and TruFor (DocTwin ships baseline runners for both).
