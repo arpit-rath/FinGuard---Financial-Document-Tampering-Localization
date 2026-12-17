@@ -45,18 +45,27 @@ def loss_fn(logits, target, alpha=0.75, gamma=2.0):
     return 10 * focal + dice
 
 
+def finguard_val_pages(root, ids):
+    def loader(did):
+        return lambda: (read_rgb(Path(root) / "images" / f"{did}.jpg"), read_mask(Path(root) / "masks" / f"{did}.png"))
+    return [loader(d) for d in ids]
+
+
 @torch.no_grad()
-def validate(model, root, ids, device, max_images=60):
+def validate(model, val_sets, device):
+    """val_sets: {name: [callable -> (img, mask)]}. Returns per-set results and the mean F1."""
     m = model.module if isinstance(model, nn.DataParallel) else model
     m.eval()
-    meter = PixelMeter(0.5)
-    for did in ids[:max_images]:
-        img = read_rgb(Path(root) / "images" / f"{did}.jpg")
-        gt = read_mask(Path(root) / "masks" / f"{did}.png")
-        prob = predict_full(m, img, device=device)
-        meter.update(prob, gt)
+    out = {}
+    for name, pages in val_sets.items():
+        meter = PixelMeter(0.5)
+        for load in pages:
+            img, gt = load()
+            meter.update(predict_full(m, img, device=device), gt)
+        out[name] = meter.result()
     m.train()
-    return meter.result()
+    out["mean_f1"] = float(np.mean([r["f1"] for k, r in out.items() if k != "mean_f1"]))
+    return out
 
 
 def main():
@@ -64,6 +73,9 @@ def main():
     ap.add_argument("--data", required=False)
     ap.add_argument("--doctamper", default=None, help="path to a DocTamper LMDB folder (optional)")
     ap.add_argument("--doctamper_max", type=int, default=20000)
+    ap.add_argument("--doctwin_repo", default=None, help="clone of github.com/UCSB-AI/DocTwin with train data unpacked")
+    ap.add_argument("--doctwin_share", type=float, default=0.5, help="share of training samples from DocTwin")
+    ap.add_argument("--doctwin_val", type=int, default=40, help="DocTwin val pages per validation")
     ap.add_argument("--backbone", default="nvidia/mit-b2")
     ap.add_argument("--no_pretrained", action="store_true")
     ap.add_argument("--no_srm", action="store_true", help="ablation: RGB only")
@@ -101,11 +113,27 @@ def main():
         rep = max(1, round(0.67 * len(dt) / max(1, len(fg))))
         sets = [FolderDataset(args.data, "train", args.crop, train=True, repeat=rep), dt]
         print(f"DocTamper items: {len(dt)}, FinGuard-IN repeated x{rep}")
+    if args.doctwin_repo:
+        from finguard.doctwin import DocTwinDataset, load_items
+        items, droot, man, st = load_items(args.doctwin_repo, "train")
+        print(f"DocTwin train ({man}): {json.dumps(st)}")
+        dtw = DocTwinDataset(items, droot, args.crop, train=True)
+        n_fg = len(sets[0]) if not args.doctamper else sum(len(s_) for s_ in sets)
+        # balance: DocTwin gets about doctwin_share of the samples
+        want_fg = len(dtw) * (1 - args.doctwin_share) / max(args.doctwin_share, 1e-6)
+        rep = max(1, round(want_fg / max(1, len(sets[0]))))
+        sets[0] = FolderDataset(args.data, "train", args.crop, train=True, repeat=rep)
+        sets.append(dtw)
+        print(f"DocTwin train images: {len(dtw)}, FinGuard-IN repeated x{rep} ({len(sets[0])})")
     train_ds = ConcatDataset(sets)
     dl = DataLoader(train_ds, batch_size=args.batch, shuffle=True, num_workers=args.workers,
                     pin_memory=True, drop_last=True, persistent_workers=args.workers > 0)
     val_ids = (Path(args.data) / "splits" / "val.txt").read_text().split()
-    print(f"train samples/epoch: {len(train_ds)}, val images: {min(len(val_ids), args.val_max)}")
+    val_sets = {"finguard": finguard_val_pages(args.data, val_ids[:args.val_max])}
+    if args.doctwin_repo:
+        from finguard.doctwin import val_pages
+        val_sets["doctwin"] = val_pages(args.doctwin_repo, args.doctwin_val)
+    print(f"train samples/epoch: {len(train_ds)}, val pages: " + ", ".join(f"{k} {len(v)}" for k, v in val_sets.items()))
 
     # ---- model
     model = FinGuardNet(args.backbone, pretrained=not args.no_pretrained, use_srm=not args.no_srm)
@@ -132,7 +160,8 @@ def main():
     logf = open(log_path, "a", newline="")
     log = csv.writer(logf)
     if start_iter == 0:
-        log.writerow(["iter", "minutes", "loss", "val_f1", "val_mean_f1_tampered", "val_auc"])
+        log.writerow(["iter", "minutes", "loss", "val_mean_f1", "finguard_f1", "finguard_auc",
+                      "doctwin_f1", "doctwin_auc"])
 
     budget = args.minutes * 60
     t0 = time.time()
@@ -163,16 +192,18 @@ def main():
                 print(f"iter {it}  loss {running:.4f}  {rate:.1f} img/s  {elapsed / 60:.1f} min")
             stop = elapsed > budget or (args.max_iters and it - start_iter >= args.max_iters)
             if it % args.val_every == 0 or stop:
-                r = validate(model, args.data, val_ids, device, args.val_max)
-                print(f"  val: F1 {r['f1']:.4f}  mean F1 (tampered) {r['mean_f1_tampered']:.4f}  "
-                      f"AUC {r['image_auc']:.3f}")
-                log.writerow([it, round(elapsed / 60, 2), round(running, 5), round(r["f1"], 5),
-                              round(r["mean_f1_tampered"], 5), round(r["image_auc"], 4)])
+                r = validate(model, val_sets, device)
+                fg_, dt_ = r["finguard"], r.get("doctwin")
+                print(f"  val: mean F1 {r['mean_f1']:.4f} | FinGuard-IN F1 {fg_['f1']:.4f} AUC {fg_['image_auc']:.3f}"
+                      + (f" | DocTwin F1 {dt_['f1']:.4f} AUC {dt_['image_auc']:.3f}" if dt_ else ""))
+                log.writerow([it, round(elapsed / 60, 2), round(running, 5), round(r["mean_f1"], 5),
+                              round(fg_["f1"], 5), round(fg_["image_auc"], 4),
+                              round(dt_["f1"], 5) if dt_ else "", round(dt_["image_auc"], 4) if dt_ else ""])
                 logf.flush()
-                extra = {"iter": it, "best_f1": max(best, r["f1"]), "val": r, "args": vars(args)}
+                extra = {"iter": it, "best_f1": max(best, r["mean_f1"]), "val": r, "args": vars(args)}
                 save_checkpoint(out / "last.pt", model, extra)
-                if r["f1"] > best:
-                    best = r["f1"]
+                if r["mean_f1"] > best:
+                    best = r["mean_f1"]
                     save_checkpoint(out / "best.pt", model, extra)
                     print(f"  saved best.pt (F1 {best:.4f})")
             if stop:

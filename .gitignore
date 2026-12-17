@@ -1,7 +1,8 @@
 __pycache__/
 *.pyc
 data/
-checkpoints/*.pt
+*.pt
 finguard_outputs/
+finguard_doctwin_outputs/
 .gradio/
 *.zip

@@ -7,3 +7,5 @@ easyocr
 gradio>=4.0
 tqdm
 lmdb
+datasets
+huggingface_hub
