@@ -38,6 +38,9 @@ FIELD_NAMES = {
 
 
 def field_label(k):
+    m = re.match(r"(earn|ded)_item(\d+)", k)
+    if m:
+        return f"{'Earning' if m.group(1) == 'earn' else 'Deduction'} line {int(m.group(2)) + 1}"
     m = re.match(r"item(\d+)_(qty|rate|amount)", k)
     if m:
         return f"Line {int(m.group(1)) + 1} {m.group(2)}"
@@ -78,8 +81,10 @@ def _num(fields, k):
 def _words_match(words_text, amount):
     if not words_text or amount is None:
         return True
-    a = re.sub(r"[^a-z]", "", words_text.lower())
-    b = re.sub(r"[^a-z]", "", amount_in_words(amount).lower())
+    def norm(t):
+        t = re.sub(r"\b(rupees?|rs|only|and|inr)\b", " ", t.lower())
+        return re.sub(r"[^a-z]", "", t)
+    a, b = norm(words_text), norm(amount_in_words(amount))
     return difflib.SequenceMatcher(None, a, b).ratio() >= 0.9
 
 
@@ -118,14 +123,16 @@ def check_rules(fields: dict, doc_type: str):
         V.append({"rule": rule, "fields": [k for k in keys if k in fields], "message": msg})
 
     if doc_type == "salary":
-        earn = [k for k in ["basic", "hra", "conveyance", "medical", "special"] if k in fields]
+        earn = sorted(k for k in fields if k.startswith("earn_item")) or \
+            [k for k in ["basic", "hra", "conveyance", "medical", "special"] if k in fields]
         if need("gross", *earn) and earn:
             checked.append("gross_sum")
             s = sum(_num(fields, k) for k in earn)
             if abs(s - _num(fields, "gross")) > TOL:
                 add("gross_sum", earn + ["gross"],
                     f"Gross earnings {R(_num(fields, 'gross'))} do not equal the sum of earnings {R(s)}")
-        ded = [k for k in ["pf", "ptax", "tds"] if k in fields]
+        ded = sorted(k for k in fields if k.startswith("ded_item")) or \
+            [k for k in ["pf", "ptax", "tds"] if k in fields]
         if need("total_ded", *ded) and ded:
             checked.append("deduction_sum")
             s = sum(_num(fields, k) for k in ded)
@@ -368,7 +375,8 @@ def detect_doc_type(tokens):
     txt = " ".join(t["text"] for t in tokens).lower()
     if "invoice" in txt or "gstin" in txt or "hsn" in txt:
         return "invoice"
-    if "payslip" in txt or "net pay" in txt or "earnings" in txt:
+    if any(w in txt for w in ("payslip", "pay slip", "salary slip", "net pay", "net salary", "take home",
+                              "earning", "gross salary")):
         return "salary"
     return "unknown"
 
@@ -406,17 +414,36 @@ def ocr_fields(img_rgb: np.ndarray, tokens=None):
                 return
 
     for t in tokens:  # amount in words
-        if re.match(r"^rupees\b", t["text"], re.I):
-            put("net_words" if dt == "salary" else "total_words", t)
+        txt = re.sub(r"^.*?\b(in\s+figures?|in\s+words|amount\s+in\s+words)\b\s*[:\-]?\s*", "", t["text"], flags=re.I)
+        txt = re.sub(r"\s+", " ", re.sub(r"[^A-Za-z ]", " ", txt)).strip()  # drop stray OCR marks
+        if re.match(r"^rupees\b", t["text"], re.I) or (
+                re.search(r"\b(thousand|hundred|lakh|crore)\b", t["text"], re.I) and re.search(r"\bonly\b", t["text"], re.I)):
+            put("net_words" if dt == "salary" else "total_words", t, txt)
 
     if dt == "salary":
-        for k, pat, ex in [("basic", r"basic", None), ("hra", r"house rent|\bhra\b", None),
-                           ("conveyance", r"conveyance", None), ("medical", r"medical", None),
-                           ("special", r"special", None), ("pf", r"provident|\bp\.?f\b", None),
+        for k, pat, ex in [("basic", r"basic", None), ("hra", r"house rent|\bh\.?\s?r\.?\s?a\b", None),
+                           ("conveyance", r"conveyance", None), ("medical", r"medical allow", None),
+                           ("special", r"special", None), ("pf", r"provident", None),
                            ("ptax", r"professional", None), ("tds", r"income tax|tds", None),
-                           ("gross", r"gross", None), ("total_ded", r"total ded", None),
-                           ("net", r"net pay", r"word")]:
+                           ("gross", r"gross|total earning", None), ("total_ded", r"total ded", None),
+                           ("net", r"net pay|net salary|take home|net amount", r"word|figure")]:
             by_label(k, pat, ex)
+        # whole columns: every amount right-aligned with the total, between the column header and it
+        for total, head, pre in [("gross", r"earning", "earn_item"), ("total_ded", r"deduction", "ded_item")]:
+            if total not in F:
+                continue
+            tb = F[total]["bbox"]
+            heads = [t for t in tokens if re.search(head, t["text"], re.I) and not re.search(r"total", t["text"], re.I)
+                     and t["bbox"][3] <= tb[1]]
+            if not heads:
+                continue
+            top = max(h["bbox"][3] for h in heads)
+            tol = max(25.0, 0.02 * img_rgb.shape[1]) if img_rgb is not None else 25.0
+            col = [t for t in tokens if _is_money(t["text"]) and top < t["bbox"][1] and t["bbox"][3] <= tb[1] + 2
+                   and abs(t["bbox"][2] - tb[2]) < tol]
+            if len(col) >= 2:
+                for i, t in enumerate(sorted(col, key=lambda t: t["bbox"][1])):
+                    put(f"{pre}{i:02d}", t)
         by_label("pay_date", r"pay date", pred=looks_like_date)
         for t in tokens:
             for w in t["text"].upper().split():

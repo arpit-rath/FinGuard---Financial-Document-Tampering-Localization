@@ -23,6 +23,21 @@ def get_model(ckpt="checkpoints/best.pt"):
     return _MODEL
 
 
+def row_label(box, tokens):
+    """Nearest non-numeric text to the left of box on the same row, e.g. 'Total Deductions'."""
+    import re
+    y0, y1 = box[1], box[3]
+    cands = []
+    for t in tokens:
+        b = t["bbox"]
+        overlap = min(y1, b[3]) - max(y0, b[1])
+        if overlap > 0.4 * min(y1 - y0, b[3] - b[1]) and b[2] <= box[0] + 5 and re.search(r"[A-Za-z]{3}", t["text"]):
+            cands.append((box[0] - b[2], t["text"]))
+    if not cands:
+        return None
+    return re.sub(r"[\s:\-]+$", "", min(cands)[1]).strip()
+
+
 def analyze(img_rgb: np.ndarray, use_pixels=True, use_rules=True, ckpt="checkpoints/best.pt"):
     t0 = time.time()
     h, w = img_rgb.shape[:2]
@@ -32,13 +47,18 @@ def analyze(img_rgb: np.ndarray, use_pixels=True, use_rules=True, ckpt="checkpoi
         from finguard.model import predict_full
         model, _, dev = m
         prob = predict_full(model, img_rgb, device=dev)
-    doc_type, fields, viol = "unknown", {}, []
+    doc_type, fields, viol, tokens = "unknown", {}, [], []
     if use_rules:
-        doc_type, fields, _ = ocr_fields(img_rgb)
+        doc_type, fields, tokens = ocr_fields(img_rgb)
         viol, _ = check_rules(fields, doc_type)
     thr = load_threshold(ckpt)
     fused, report = fuse(prob, fields, viol, shape=(h, w), thr=thr)
     regs = regions(fused, fields, viol, report, thr=thr)
+    for r in regs:  # name a region that matched no known field after the label on its row
+        if not r["fields"] and tokens:
+            lab = row_label(r["box"], tokens)
+            if lab:
+                r["reason"] = r["reason"].replace("Unlabelled region", f"{lab} value", 1)
     n_t = sum(r["status"] == "tampered" for r in regs)
     n_i = sum(r["status"] == "inconsistent" for r in regs)
     peak = float(np.percentile(fused, 99.9)) if fused.size else 0.0
