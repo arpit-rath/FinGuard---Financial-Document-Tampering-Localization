@@ -1,0 +1,9 @@
+# Install PyTorch with CUDA first (see README), then:
+pillow>=10.1
+numpy
+opencv-python
+transformers>=4.40
+easyocr
+gradio>=4.0
+tqdm
+lmdb
